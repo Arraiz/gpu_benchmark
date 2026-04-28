@@ -26,6 +26,11 @@ DATASETS = {
         "label": "kortxovision (17 clases, 705 imgs)",
         "local_dir": Path("datasets/kortxovision"),
     },
+    "kortxovision_completo": {
+        "yaml": str(Path("datasets/kortxovision_completo/data.yml").resolve()),
+        "label": "kortxovision completo (>10k imágenes)",
+        "local_dir": Path("datasets/kortxovision_completo"),
+    },
 }
 
 
@@ -61,20 +66,30 @@ def select_gpu(gpus):
     sys.exit(1)
 
 
-def ensure_kortxovision():
-    local_dir = DATASETS["kortxovision"]["local_dir"]
-    yaml = Path(DATASETS["kortxovision"]["yaml"])
+HF_REPOS = {
+    "kortxovision": "mikeldiez/kortxovision",
+    "kortxovision_completo": "mikeldiez/kortxovision_completo",
+}
+
+
+def ensure_dataset(dataset_key: str):
+    ds = DATASETS[dataset_key]
+    yaml = Path(ds["yaml"])
     if yaml.exists():
-        print("Dataset kortxovision ya presente.")
+        print(f"Dataset {dataset_key} ya presente.")
         return
-    print("Descargando kortxovision desde HuggingFace (~337 MB)...")
+    repo_id = HF_REPOS.get(dataset_key)
+    if repo_id is None:
+        print(f"[!] No hay repo HuggingFace configurado para '{dataset_key}'. Coloca el dataset en {ds['local_dir']} manualmente.")
+        sys.exit(1)
+    print(f"Descargando {dataset_key} desde HuggingFace ({repo_id})...")
     from huggingface_hub import snapshot_download
     snapshot_download(
-        repo_id="mikeldiez/kortxovision",
+        repo_id=repo_id,
         repo_type="dataset",
-        local_dir=str(local_dir),
+        local_dir=str(ds["local_dir"]),
     )
-    print(f"Dataset descargado en {local_dir}/")
+    print(f"Dataset descargado en {ds['local_dir']}/")
 
 
 def run_benchmark(epochs: int, batch: int, gpu_id: int, dataset_key: str):
@@ -103,8 +118,8 @@ def run_benchmark(epochs: int, batch: int, gpu_id: int, dataset_key: str):
     print(f"  Batch : {'auto' if batch == -1 else batch}")
     print("=" * 60 + "\n")
 
-    if dataset_key == "kortxovision":
-        ensure_kortxovision()
+    if dataset_key == "kortxovision" or dataset_key == "kortxovision_completo":
+        ensure_dataset(dataset_key)
 
     # kortxovision tiene 705 imágenes: batch grande → LR efectivo alto → colapso.
     # Con batch=2 el LR auto escala a ~0.000476 (conservador) y converge bien.
