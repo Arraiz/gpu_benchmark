@@ -1,6 +1,10 @@
 """
-Benchmark YOLO11m con dataset kortxovision.
-Uso: python benchmark.py [--epochs N] [--batch N] [--gpu N]
+Benchmark YOLO11m.
+Uso: python benchmark.py [--epochs N] [--batch N] [--gpu N] [--dataset NAME]
+
+Datasets disponibles:
+  coco128      (default) 128 imágenes COCO, clases conocidas por el modelo
+  kortxovision Dataset de herramientas Tknika (705 imágenes, 17 clases)
 """
 import argparse
 import csv
@@ -9,11 +13,20 @@ import time
 from pathlib import Path
 
 import torch
-from huggingface_hub import snapshot_download
 from ultralytics import YOLO
 
-DATASET_DIR = Path("datasets/kortxovision")
-DATA_YAML = DATASET_DIR / "data.yml"
+DATASETS = {
+    "coco128": {
+        "yaml": "coco128.yaml",
+        "label": "COCO128 (80 clases, 128 imgs)",
+        "local_dir": None,
+    },
+    "kortxovision": {
+        "yaml": str(Path("datasets/kortxovision/data.yml").resolve()),
+        "label": "kortxovision (17 clases, 705 imgs)",
+        "local_dir": Path("datasets/kortxovision"),
+    },
+}
 
 
 def list_gpus():
@@ -48,26 +61,23 @@ def select_gpu(gpus):
     sys.exit(1)
 
 
-def is_blackwell(gpu_id):
-    if not torch.cuda.is_available():
-        return False
-    return torch.cuda.get_device_properties(gpu_id).major >= 12
-
-
-def download_dataset():
-    if DATA_YAML.exists():
-        print("Dataset ya presente, saltando descarga.")
+def ensure_kortxovision():
+    local_dir = DATASETS["kortxovision"]["local_dir"]
+    yaml = Path(DATASETS["kortxovision"]["yaml"])
+    if yaml.exists():
+        print("Dataset kortxovision ya presente.")
         return
     print("Descargando kortxovision desde HuggingFace (~337 MB)...")
+    from huggingface_hub import snapshot_download
     snapshot_download(
         repo_id="mikeldiez/kortxovision",
         repo_type="dataset",
-        local_dir=str(DATASET_DIR),
+        local_dir=str(local_dir),
     )
-    print(f"Dataset descargado en {DATASET_DIR}/")
+    print(f"Dataset descargado en {local_dir}/")
 
 
-def run_benchmark(epochs: int, batch: int, gpu_id: int):
+def run_benchmark(epochs: int, batch: int, gpu_id: int, dataset_key: str):
     gpus = list_gpus()
     if gpus and gpu_id < len(gpus):
         gpu = gpus[gpu_id]
@@ -79,8 +89,10 @@ def run_benchmark(epochs: int, batch: int, gpu_id: int):
         vram = 0
         device = "cpu"
 
+    ds = DATASETS[dataset_key]
+
     print("\n" + "=" * 60)
-    print("  YOLO11m Benchmark — kortxovision (17 clases)")
+    print(f"  YOLO11m Benchmark — {ds['label']}")
     print("=" * 60)
     if gpu_name:
         print(f"  GPU   : [{gpu_id}] {gpu_name}")
@@ -91,18 +103,19 @@ def run_benchmark(epochs: int, batch: int, gpu_id: int):
     print(f"  Batch : {'auto' if batch == -1 else batch}")
     print("=" * 60 + "\n")
 
-    if is_blackwell(gpu_id):
-        # Bug en cuDNN 91900 con SM 12.0: gradientes incorrectos con TF32
-        torch.backends.cudnn.allow_tf32 = False
-        print("[!] Blackwell detectado: TF32 desactivado (workaround cuDNN bug)\n")
+    if dataset_key == "kortxovision":
+        ensure_kortxovision()
 
-    download_dataset()
+    # kortxovision tiene 705 imágenes: batch grande → LR efectivo alto → colapso.
+    # Con batch=2 el LR auto escala a ~0.000476 (conservador) y converge bien.
+    if batch == -1 and dataset_key == "kortxovision":
+        batch = 2
 
     model = YOLO("yolo11m.pt")
 
     t0 = time.time()
     results = model.train(
-        data=str(DATA_YAML.resolve()),
+        data=ds["yaml"],
         epochs=epochs,
         imgsz=640,
         batch=batch,
@@ -110,8 +123,8 @@ def run_benchmark(epochs: int, batch: int, gpu_id: int):
         amp=True,
         cache=True,
         workers=8,
-        project="runs",
-        name="benchmark_kortxo",
+        project=str(Path(__file__).parent / "runs"),
+        name="benchmark",
         exist_ok=True,
         seed=42,
         deterministic=True,
@@ -131,10 +144,12 @@ def run_benchmark(epochs: int, batch: int, gpu_id: int):
     print("  RESULTADOS FINALES")
     print("=" * 60)
     print(f"  GPU         : [{gpu_id}] {gpu_name or 'CPU'} ({vram:.1f} GB)")
+    print(f"  Dataset     : {ds['label']}")
     print(f"  Tiempo total: {elapsed / 60:.1f} min  ({elapsed:.0f} s)")
     print(f"  Epochs      : {epochs}")
 
     best_map50 = 0.0
+    best = last = None
     if csv_path.exists():
         with open(csv_path) as f:
             rows = list(csv.DictReader(f))
@@ -160,35 +175,66 @@ def run_benchmark(epochs: int, batch: int, gpu_id: int):
 
     best_pt = save_dir / "weights" / "best.pt"
     print("\n  Validando best.pt...")
+    val_map50 = val_map = val_inference_ms = None
     if best_pt.exists():
         val_model = YOLO(str(best_pt))
         val_results = val_model.val(
-            data=str(DATA_YAML.resolve()),
+            data=ds["yaml"],
             device=device,
             verbose=False,
         )
         speed = val_results.speed
-        print(f"  Inferencia  : {speed['inference']:.1f} ms/imagen")
-        print(f"  mAP50 final : {val_results.box.map50:.4f}")
-        print(f"  mAP50-95    : {val_results.box.map:.4f}")
+        val_map50 = val_results.box.map50
+        val_map = val_results.box.map
+        val_inference_ms = speed["inference"]
+        print(f"  Inferencia  : {val_inference_ms:.1f} ms/imagen")
+        print(f"  mAP50 final : {val_map50:.4f}")
+        print(f"  mAP50-95    : {val_map:.4f}")
 
     print(f"\n  Pesos guardados en: {best_pt}")
     print("=" * 60 + "\n")
 
+    txt_path = save_dir / "metrics.txt"
+    with open(txt_path, "w") as f:
+        f.write(f"GPU         : [{gpu_id}] {gpu_name or 'CPU'} ({vram:.1f} GB)\n")
+        f.write(f"Dataset     : {ds['label']}\n")
+        f.write(f"Epochs      : {epochs}\n")
+        f.write(f"Batch       : {'auto' if batch == -1 else batch}\n")
+        f.write(f"Tiempo total: {elapsed / 60:.1f} min ({elapsed:.0f} s)\n")
+        if best and best_map50:
+            ep  = best.get("                               epoch", best.get("epoch", "?")).strip()
+            m50 = float(best.get("metrics/mAP50(B)", 0).strip() or 0)
+            m95 = float(best.get("metrics/mAP50-95(B)", 0).strip() or 0)
+            p   = float(best.get("metrics/precision(B)", 0).strip() or 0)
+            rc  = float(best.get("metrics/recall(B)", 0).strip() or 0)
+            f.write(f"\nMejor epoch : {ep}\n")
+            f.write(f"mAP50       : {m50:.4f}\n")
+            f.write(f"mAP50-95    : {m95:.4f}\n")
+            f.write(f"Precision   : {p:.4f}\n")
+            f.write(f"Recall      : {rc:.4f}\n")
+        if val_map50 is not None:
+            f.write(f"\nValidacion final (best.pt)\n")
+            f.write(f"mAP50       : {val_map50:.4f}\n")
+            f.write(f"mAP50-95    : {val_map:.4f}\n")
+            f.write(f"Inferencia  : {val_inference_ms:.1f} ms/imagen\n")
+    print(f"  Metricas guardadas en: {txt_path}\n")
+
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Benchmark YOLO11m kortxovision")
+    parser = argparse.ArgumentParser(description="Benchmark YOLO11m")
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--batch", type=int, default=-1)
     parser.add_argument("--gpu", type=int, default=None,
                         help="Indice de GPU; si se omite y hay varias, pregunta")
+    parser.add_argument("--dataset", choices=list(DATASETS.keys()), default="coco128",
+                        help="Dataset a usar (default: coco128)")
     args = parser.parse_args()
 
     gpus = list_gpus()
 
     if not gpus:
         print("[!] No se detectaron GPUs NVIDIA. Corriendo en CPU.")
-        run_benchmark(args.epochs, args.batch, 0)
+        run_benchmark(args.epochs, args.batch, 0, args.dataset)
         sys.exit(0)
 
     if args.gpu is not None:
@@ -198,4 +244,4 @@ if __name__ == "__main__":
     else:
         gpu_id = select_gpu(gpus)
 
-    run_benchmark(args.epochs, args.batch, gpu_id)
+    run_benchmark(args.epochs, args.batch, gpu_id, args.dataset)
